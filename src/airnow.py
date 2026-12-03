@@ -86,14 +86,26 @@ class AirNowAPI(object):
                 log.warning(f'AirNow API returned HTTP {r.status_code} - retrying in {wait}s ({attempt + 1}/{max_retries})')
                 sleep(wait)
                 continue
-            r.raise_for_status()
+            self._raise_for_status(r)
             body = r.json()
             # Errors are sometimes returned as an HTTP 200 with an error object instead of a list
             if isinstance(body, dict):
                 raise requests.exceptions.HTTPError(f'AirNow API error: {body}', response=r)
             return body
-        r.raise_for_status()
+        self._raise_for_status(r)
         raise requests.exceptions.HTTPError(f'AirNow API failed after {max_retries} retries', response=r)
+
+    # Like Response.raise_for_status(), but the message never includes the request URL,
+    # which carries API_KEY as a query parameter. Includes AirNow's response body instead.
+    @staticmethod
+    def _raise_for_status(r):
+        if r.status_code < 400:
+            return
+        message = f'HTTP {r.status_code} from AirNow: {r.text.strip()[:500]}'
+        if r.status_code in (401, 403):
+            message += ' - AirNow rejected AIRNOW_API_KEY. Use the API key shown on your AirNow API account page ' \
+                       'after logging in at https://docs.airnowapi.org/, not your account password.'
+        raise requests.exceptions.HTTPError(message, response=r)
 
     # Fetch all hourly observations (long format) for monitors in AIRNOW_BBOX
     def fetch_observations(self, start_time, end_time=None) -> pd.DataFrame:

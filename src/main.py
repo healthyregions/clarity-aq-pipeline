@@ -25,6 +25,8 @@ logging.getLogger('s3fs').setLevel(level=logging.INFO)
 logging.getLogger('aiobotocore.regions').setLevel(level=logging.INFO)
 logging.getLogger('botocore').setLevel(level=logging.INFO)
 logging.getLogger('botocore.hooks').setLevel(level=logging.INFO)
+# urllib3 logs full request URLs at DEBUG, which would expose AIRNOW_API_KEY (sent as a query parameter)
+logging.getLogger('urllib3').setLevel(level=logging.INFO)
 
 # Workaround(?) for _duckdb.NotImplementedException: Not implemented Error: Data type 'str' not recognized
 pd.options.future.infer_string = False
