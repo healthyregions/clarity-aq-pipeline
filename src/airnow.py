@@ -49,6 +49,21 @@ def _ceil_hour(dt: datetime) -> datetime:
     return floored if floored == dt else floored + timedelta(hours=1)
 
 
+# AirNow sometimes leaves FullAQSCode empty, and IntlAQSCode carries a '840' (USA) country prefix.
+# Reduce both to the same 9-digit AQS site code so a site always gets the same datasourceId.
+def _aqs_site_id(full_code, intl_code) -> str:
+    for code in (full_code, intl_code):
+        if code is None or (isinstance(code, float) and np.isnan(code)):
+            continue
+        code = str(code).strip()
+        if not code:
+            continue
+        if len(code) == 12 and code.startswith('840'):
+            code = code[3:]
+        return code
+    raise ValueError(f'AirNow observation has no AQS site code: FullAQSCode={full_code!r}, IntlAQSCode={intl_code!r}')
+
+
 def _normalize_parameter(name: str) -> str:
     # 'PM2.5' -> 'PM25', 'no2' -> 'NO2'
     return str(name).replace('.', '').replace('_', '').upper()
@@ -185,11 +200,8 @@ class AirNowAPI(object):
 
         obs = observations.copy()
 
-        # Prefer the full AQS code (unique per site), fall back to the international code
-        aqs = obs['FullAQSCode'] if 'FullAQSCode' in obs else pd.Series(index=obs.index, dtype=object)
-        if 'IntlAQSCode' in obs:
-            aqs = aqs.fillna(obs['IntlAQSCode'])
-        obs['sourceId'] = aqs.astype(str)
+        # Identify each site by its 9-digit AQS code (state + county + site), whichever AirNow field has it
+        obs['sourceId'] = [_aqs_site_id(row.get('FullAQSCode'), row.get('IntlAQSCode')) for row in obs.to_dict('records')]
         obs['datasourceId'] = SOURCE_TYPE + '_' + obs['sourceId']
         obs['locationLatitude'] = pd.to_numeric(obs['Latitude']).round(4)
         obs['locationLongitude'] = pd.to_numeric(obs['Longitude']).round(4)

@@ -370,6 +370,11 @@ def merge_new_data(existing_df, data_to_merge):
     merged_df['type'] = pd.Categorical(merged_df['type'], categories=custom_order, ordered=True)
     merged_df['date'] = merged_df['date'].astype('str')
 
+    # Sensor values are always stored as doubles. Without this, a run with no daily/weekly rows can
+    # leave whole-number values (e.g. AQI) as object/int columns instead of float64.
+    sensor_columns = [col for col in merged_df.columns if col not in ['type', 'date']]
+    merged_df[sensor_columns] = merged_df[sensor_columns].apply(pd.to_numeric, errors='coerce').astype('float64')
+
     # Sort by type, then reverse sort by date for optimal retrieval of latest metrics
     merged_df.sort_values(by=['type','date'], ascending=[False, False], inplace=True)
     return merged_df
