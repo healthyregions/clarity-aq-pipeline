@@ -1,273 +1,343 @@
 # clarity-aq-pipeline
 
-This repo holds scripts and GitHub Actions that extract and manipulate air quality sensor data from Clarity's API for aggregated storage and display in TDB web-based visualizations.
+Data pipeline for the [Open Air Chicago](https://www.chicago.gov/city/en/depts/cdph/supp_info/Environment/open-air-chicago.html) air quality sensor network.
 
-## Resources
+The pipeline fetches measurements from the [Clarity](https://www.clarity.io/) REST API v2, runs quality-control and time-averaging with R scripts, and merges the results into public Parquet datasets in Amazon S3. These datasets power the [Our Air](https://github.com/healthyregions/chi-air) Chicago community dashboard.
 
-- Clarity API docs: https://api-guide.clarity.io/
-- Sample data: ./sample-data/Clarity_sample_data-40k.csv
-    - We've been provided this CSV of sample data from Clarity. Originally this was a much bigger CSV (~100mb) so I've truncated it to ~40k rows.
-    - The sample data looks to be in the [csv-wide](https://api-guide.clarity.io/v2/measurements/recent-datasource-measurements/#csv-wide) format, and it includes many different measurements (the majority of which have empty values).
-    - On first glance it includes a continuous series of measurements from 4 different sources over a period of time
-    - We will presumably be selecting a much smaller set of variables. There is also a [json-long](https://api-guide.clarity.io/v2/measurements/recent-datasource-measurements/#json-long) format.
+- [How it works](#how-it-works)
+- [Getting started](#getting-started)
+- [Running the pipeline](#running-the-pipeline)
+- [Command-line reference](#command-line-reference)
+- [Operations](#operations)
+- [Output datasets](#output-datasets)
+- [Local testing with MinIO](#local-testing-with-minio)
+- [Production (GitHub Actions)](#production-github-actions)
+- [Repository layout](#repository-layout)
+- [Resources](#resources)
 
-## Workflow considerations
+## How it works
 
-Draft workflow pipeline:
+```mermaid
+flowchart LR
+    A[Clarity API v2] -->|fetch| B["{metric}-raw-measurements.csv"]
+    B -->|drop rows with qcAssessment = invalid| C[R cleaning script]
+    C -->|hourly, daily, weekly, monthly, seasonal, yearly averages| D["{metric}-measurements.csv"]
+    D -->|pivot + merge| E[("S3: chicago-aq/current/")]
+    E --> F[Our Air dashboard]
+```
 
-![image](https://github.com/user-attachments/assets/2790d444-d92f-420e-a28b-99f469c08399)
+For each requested operation (metric), the pipeline always runs three stages in order:
 
-### Unknowns
+1. **Fetch** new measurements from the Clarity API.
+   - `--recent` uses Clarity's Recent Measurements endpoint (a fast cache holding roughly the past 24 hours).
+   - `--historical` requests a Historical Measurements report and polls until it is ready. These requests are expensive for Clarity and limited to about 30 every 24 hours, so use them sparingly.
+   - Sensor locations are returned alongside the measurements. The pipeline also queries the Datasources API for each sensor's name, group and tags, and merges all of it into `locations.parquet.brotli`.
+   - Writes `{metric}-raw-measurements.csv` to `LOCAL_OUTPUT_DIR`.
+2. **Clean** the fetched measurements.
+   - If the operation sets `qc: true`, rows whose `qcAssessment` is `invalid` are dropped first.
+   - The operation's R script (`cleaningScript`) then computes hourly averages plus any daily, weekly, monthly, seasonal or yearly averages covered by the date range. Averages that don't meet these validity thresholds are discarded:
 
-- What metrics will we be collecting?
-- How many measurements will we be getting per day?
-- What temporal resolution is needed on the frontend visualizations?
-    - Do we need to show current air conditions?
-    - Do we need to show yesterday, 7-day average, etc?
-- How often should we request data?
-    - Probably once every 24 hours
-    - [Continuation tokens](https://api-guide.clarity.io/v2/measurements/recent-datasource-measurements/#continuations) allow us to query for all measurements that have been taken since our last query
-- Where will we store the data?
-    - Options include static files in S3, RDS database, Google BigQuery, etc.
-    - If we go the static file route, [parquet](https://parquet.apache.org/) or [geoparquet](https://geoparquet.org/) files are an intriguing option, as they are static files that can be queried with SQL using DuckDB
-        - Workflow example with (geo)parquet files:
-            1. Script/job 1 fetches data from Clarity API, performs cleaning/transformations on it, and writes data to new daily parquet file
-            2. Script/job 2 runs sql queries across latest file and past files to generate various
-        - A geoparquet file would allow for spatial queries, such as all censor measurements within a certain area of interest
+     | Average  | Valid when                 |
+     | -------- | -------------------------- |
+     | hourly   | ≥ `minObsPerHour` valid observations (set per operation in `operations.yml`) |
+     | daily    | > 20 valid hours           |
+     | weekly   | > 5 valid days             |
+     | monthly  | > 21 valid days            |
+     | seasonal | > 60 valid days            |
+     | yearly   | > 220 valid days           |
 
+   - Writes `{metric}-measurements.csv` to `LOCAL_OUTPUT_DIR`.
+3. **Merge** the cleaned measurements into the existing Parquet dataset in S3 (or MinIO), and update the matching `{metric}.index.json`.
 
-## Quick Start
-Python client for fetching recent and historical measurements from the [Clarity](https://www.clarity.io/) REST API V2.
+## Getting started
 
-Cleans measurement data using R script.
+### Prerequisites
 
-Merges resulting cleaned data into Parquet dataset in S3.
+- **Recommended:** Docker Engine (Linux) or Docker Desktop (macOS / Windows)
+- **For local development without Docker:** Conda (or Mamba) and R with the `dplyr`, `slider`, `jsonlite` and `arrow` packages
+- A Clarity API key, and S3 credentials with write access to the target bucket (or a local MinIO instance; see [below](#local-testing-with-minio))
 
-## Getting Started
-Prerequisites:
-* Recommended: Docker Engine (Linux) or Docker Desktop (macOS / Windows)
-* Conda + Python for local development
+### Clone and configure
 
-Clone this repo to get started:
 ```bash
 git clone https://github.com/healthyregions/clarity-aq-pipeline
 cd clarity-aq-pipeline/
-```
-
-First, copy `.env.example` to `.env` and edit the `CLARITY_API_KEY`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY`:
-```bash
 cp .env.example .env
-vi .env
 ```
-*By default AWS S3 will be used, but MinIO can be configured instead (see below)*
 
-### Docker / Compose (Staging)
-To build a fresh Docker image:
+Edit `.env` and set at least `CLARITY_API_KEY`, `S3_ACCESS_KEY` and `S3_SECRET_KEY`. Never commit `.env`.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LOGLEVEL` | `info` | Python log level (`debug`, `info`, `error`, ...) |
+| `CLARITY_API_KEY` | | **Required.** Clarity API key |
+| `CLARITY_ORG_NAME` | `cityof58A9` | Clarity organization to query |
+| `CLARITY_USE_CONTINUATION_TOKEN` | `false` | Use [continuation tokens](https://api-guide.clarity.io/v2/measurements/recent-datasource-measurements/#continuations) for recent measurements |
+| `CLARITY_REPORT_ID` | | Resume polling an in-progress historical report instead of requesting a new one |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | | **Required.** S3 (or MinIO) credentials |
+| `S3_BUCKET_NAME` | `chicago-aq` | Destination bucket |
+| `S3_REGION` | `us-east-2` | AWS region (ignored when `S3_ENDPOINT_URL` is set) |
+| `S3_ENDPOINT_URL` | AWS S3 | Custom S3 endpoint, such as `http://localhost:9000` for MinIO |
+| `S3_STORAGE_CLASS` | `STANDARD` in `.env.example` | S3 storage class for uploaded objects |
+| `LOCAL_OUTPUT_DIR` | `/home/rstudio/data` | Where intermediate CSV files are written |
+| `HISTORICAL_START_TIME` / `HISTORICAL_END_TIME` | previous full month | Default date range for `--historical` |
+| `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` | | Only needed for the local MinIO service |
+
+## Running the pipeline
+
+### With Docker Compose (recommended)
+
+Build the image:
+
 ```bash
 docker compose build aq
 ```
-If you modify any of the source code, you will need to rebuild the image (or add `--build` to any command below)
 
-Each of these examples will run all stages of the pipeline (see below). We provide:
+The `src/` and `scripts/` folders are mounted into the container, so code changes take effect without a rebuild. If you change `environment.yml`, `operations.yml` or the `Dockerfile`, rebuild the image (or add `--build` to any `docker compose run` command).
+
+Each of these commands runs all three stages for the `nowcast_aqi`, `clarity_pm25` and `clarity_no2` operations:
+
 ```bash
-# Recent measurements (default: past ~3 hours)
+# Recent measurements (start of the current hour minus 3 hours, to now)
 docker compose run --rm -it aq --recent --op nowcast_aqi clarity_pm25 clarity_no2
-# Historical measurements (default: past full month)
+
+# Historical measurements (default: previous full month)
 docker compose run --rm -it aq --historical --fetch --op nowcast_aqi clarity_pm25 clarity_no2
 
-# Past full day (>20 valid hours)
-docker compose run --rm -it aq --historical --daily --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-# Past full week (>5 valid days)
-docker compose run --rm -it aq --historical --weekly --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-# Past full month (>21 valid days)
-docker compose run --rm -it aq --historical --monthly --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-# Past full season (>60 valid days)
+# Previous full day / week / month / season / year
+docker compose run --rm -it aq --historical --daily    --fetch --op nowcast_aqi clarity_pm25 clarity_no2
+docker compose run --rm -it aq --historical --weekly   --fetch --op nowcast_aqi clarity_pm25 clarity_no2
+docker compose run --rm -it aq --historical --monthly  --fetch --op nowcast_aqi clarity_pm25 clarity_no2
 docker compose run --rm -it aq --historical --seasonal --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-# Past full year (>220 valid days)
-docker compose run --rm -it aq --historical --yearly --fetch --op nowcast_aqi clarity_pm25 clarity_no2
+docker compose run --rm -it aq --historical --yearly   --fetch --op nowcast_aqi clarity_pm25 clarity_no2
 
-# Custom date range: between 2026-01-01T00:00:00Z and now
+# Custom range: 2026-01-01T00:00:00Z to now
 docker compose run --rm -it aq --recent '2026-01-01T00:00:00Z' --op nowcast_aqi clarity_pm25 clarity_no2
-# Custom date range: between 2026-01-01T00:00:00Z and 2026-02-01T00:00:00Z
+
+# Custom range: 2026-01-01T00:00:00Z to 2026-02-01T00:00:00Z
 docker compose run --rm -it aq --historical --fetch '2026-01-01T00:00:00Z' '2026-02-01T00:00:00Z' --op nowcast_aqi clarity_pm25 clarity_no2
 ```
 
-### Conda + Python (Local Development)
-Create and switch to new conda environment, then run python script
+Intermediate CSV files are written to `./data/` on the host.
+
+### With Conda (local development)
+
+Run these commands from the repository root, since the pipeline reads `./operations.yml` and `./scripts/` relative to the current directory. The Python code doesn't read `.env` on its own, so export it into your shell first:
+
 ```bash
-conda create -n clarity -f environment.yml
+conda env create -n clarity -f environment.yml
 conda activate clarity
 
-# Recent measurements (default: past ~3 hours)
-python ./main.py --recent --op nowcast_aqi clarity_pm25 clarity_no2
+set -a; source .env; set +a
+export LOCAL_OUTPUT_DIR=./data
+mkdir -p "$LOCAL_OUTPUT_DIR"
 
-# Historical measurements (default: past full month)
-python ./main.py --historical --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-
-# Past full day (>20 valid hours)
-python ./main.py --historical --daily --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-# Past full week (>5 valid days)
-python ./main.py --historical --weekly --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-# Past full month (>21 valid days)
-python ./main.py --historical --monthly --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-# Past full season (>60 valid days)
-python ./main.py --historical --seasonal --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-# Past full year (>220 valid days)
-python ./main.py --historical --yearly --fetch --op nowcast_aqi clarity_pm25 clarity_no2
-
-# Custom date range: between 2026-01-01T00:00:00Z and now
-python ./main.py --recent '2026-01-01T00:00:00Z' --op nowcast_aqi clarity_pm25 clarity_no2
-# Custom date range: between 2026-01-01T00:00:00Z and 2026-02-01T00:00:00Z
-python ./main.py --historical --fetch '2026-01-01T00:00:00Z' '2026-02-01T00:00:00Z' --op nowcast_aqi clarity_pm25 clarity_no2
+python ./src/main.py --recent --op nowcast_aqi clarity_pm25 clarity_no2
+python ./src/main.py --historical --daily --fetch --op nowcast_aqi clarity_pm25 clarity_no2
 ```
 
+Every Docker Compose example above works the same way with `python ./src/main.py` in place of `docker compose run --rm -it aq`.
 
-## Modes of Operation
-There are 2 different types of measurements we can fetch:
-* `--recent` (default): gathers measurements from start time to now
-* `--historical`: gathers measurements from start time to end time
+## Command-line reference
 
-### Optional Arguments
-There are a few optional arguments you can use to change how the pipeline runs
-
-Some apply to all situations, and some are case-specific:
-* `--fetch`: if provided, fetch new metrics. otherwise latest/cached metrics will be used. We almost always use `--fetch`, but it can be helpful when debugging to use the cache instead
-* `--weekly` Measurements occurred between start time and end time
-
-### Required Arguments
-* `--op` provides a list of operations to run. This is a list of metric names (see below), for example: `--op nowcast_aqi clarity_no2`
-
-There are currently 3 `operations` (parameters / indicators) defined for this pipeline:
-* `nowcast_aqi` - per-hour AQI Nowcast data from Clarity, as hourly data
-* ~~`mean_pm25`~~ - per-minute PM2.5 data cleaned via R script from UIC, aggregated into hourly data (currently awaiting a new cleanup script)
-* `clarity_pm25` - per-hour PM2.5 data cleaned via Clarity's internal processes
-* `clarity_no2` - per-hour NO2 data cleaned via Clarity's internal processes
-
-#### Operation Stages: `fetch`, `clean`, and `merge`
-For each operation/metric, there are 3 (somewhat informal) stages that will always be run in a predetermined order:
-* `fetch` new measurement values from Clarity API
-  * Also fetches and merges `locations.parquet`, since it is only returned as part of the request to fetch measurements from the API
-  * Performs and additional fetch on the Datasources API to gather the name, group, and tags for each sensor
-  * This stage produces a CSV file containing the newly-fetched raw/uncleaned metric data: `{metric_name}-raw-measurements.csv`
-  * For cached testing: if `--fetch` is not provided, the most recently fetched measurements will be used instead
-* `clean` the most recently fetched measurements using the R script
-  * The `scripts/aqi_qa_qc.R` R script performs no data cleaning, and simply aggregates hourly data into daily/weekly/monthly/seasonal/yearly averages if applicable
-  * The `scripts/pm25_qa_qc.R` R script is not currently being used, but it would expect the following metrics to be part of the returned data:
-    * `pm2_5ConcMassIndividual`
-    * `relHumidInternalIndividual`
-    * `temperatureInternalIndividual`
-  * This stage expects `qc` values to be provided. We examine these to discard results that are marked as `invalid`
-  * Validity Thresholds - averages will be disregarded if they do not meet these minimums
-    * `hourly`: >=75% completeness to qualify as a valid hourly average
-    * `daily`: >20 valid hours to qualify as a valid daily average
-    * `weekly`: >5 valid days to qualify as a valid weekly average
-    * `monthly`: >21 valid days to qualify as a valid monthly average
-    * `seasonal`: >60 valid days to qualify as a valid seasonal average
-    * `yearly`: >220 valid days to qualify as a valid yearly average
-  * This stage produces a CSV file containing the cleaned metric data: `{metric_name}-measurements.csv`
-* `merge` the cleaned measurements into the Parquet dataset in S3
-    * This stage merges the cleaned measurements from above into the existing dataset in S3
-    * For local development, you can use MinIO instead of S3 (see "Local Testing Using MinIO" below)
-    * This stage produces a small JSON file named `{metric_name}.index.json`
-    * This file provides the first row index of each `type` (e.g. index of first hour, index of first day, etc)
-
-### Resulting S3 Files
-Various Parquet datasets are produced by this process. If these files exist, their contents will be merged with any updated data received.
-
-`.lock` - temporary file indicating that a process is writing to the S3 bucket. These types of collisions should be very rare.
-
-`locations.parquet` - contains sensor lat/long, names, groups, tags, zip*, neighborhood*, ward*
-  * \* denotes a column that was manually added - these columns are not returned by the Clarity API
-  * To optimize loading/querying in the frontend, Parquet file is compressed using [BROTLI compression](https://parquet.apache.org/docs/file-format/data-pages/compression/)
-  * This is created during the `--fetch` stage (see below)
-```bash
-INFO:config:Successfully updated locations dataset!
-    datasourceId  sourceId currentSourceId  ...               name  group     tags
-0      DACZY2913  A3KT6T74        A3KT6T74  ...      Rogers Park 2   None       []     
-1      DAETQ5676  A74GKPFK        A74GKPFK  ...        Montclare 2   None       []     
-2      DAEXF8484  AP7HCCXJ        AP7HCCXJ  ...  Mount Greenwood 1   None       []     
-3      DAHAJ0678  A9QKCK4N        A9QKCK4N  ...          Ashburn 1   None       []     
-4      DAHWZ2321  AQ96FCW7        AQ96FCW7  ...      Albany Park 2   None       []     
-..           ...       ...             ...  ...                ...    ...      ...     
-275    DZIHS7092  A44F7W3K        A44F7W3K  ...   Archer Heights 2   None       []     
-276    DZKWB0839  ANNVFLYT        ANNVFLYT  ...        East Side 2   None  [ComEd]     
-277    DZLAV7766  AQ3669WV        AQ3669WV  ...           Austin 4   None       []     
-278    DZTFU6199  A6LYVKHK        A6LYVKHK  ...          Ashburn 7   None       []     
-279    DZUWB2477  ANMRQ7C4        ANMRQ7C4  ...   North Lawndale 1   None  [ComEd]     
-
-[280 rows x 9 columns]
+```
+python ./src/main.py [--recent | --historical] [startTime] [endTime] [options] --op <operation> [<operation> ...]
 ```
 
-`{metric_name}.index.json` - a JSON map of `type` -> first row index where that type occurs
-  * One index file for each metric tracked (`nowcast_aqi` + `clarity_pm25` + `clarity_no2`)
-  * This is created during the `--merge` stage (see below)
-  * Index can differ between metrics, as not all metrics may have the same number of rows
+**Measurement type** (choose one)
 
-`{metric_name}.parquet.brotli` - contains sensor values for this metric
-  * One Parquet file for each metric tracked (`nowcast_aqi` + `clarity_pm25` + `clarity_no2`)
-  * To optimize loading/querying in the frontend, Parquet file is compressed using [BROTLI compression](https://parquet.apache.org/docs/file-format/data-pages/compression/)
-  * This is created during the `--merge` stage (see below)
-  * Now sorted with latest hourly row first - optimal for the initial data fetch for the frontend dashboard
-```bash
-INFO:config:Successfully updated parquet file in S3: chicago-aq/current/mean_pm25.parquet
-INFO:config:Successfully updated mean_pm25 dataset!
+| Flag | Description |
+| --- | --- |
+| `-r`, `--recent` | Fetch recent measurements from `startTime` (default: start of the current hour minus 3 hours) to now. Recent runs always fetch. |
+| `-H`, `--historical` | Request a historical report from `startTime` to `endTime` (default: previous full month). |
+
+**Date range**
+
+| Argument | Description |
+| --- | --- |
+| `startTime` | Optional ISO 8601 start time, e.g. `2026-01-01T00:00:00Z` |
+| `endTime` | Optional ISO 8601 end time (`--historical` only) |
+| `--daily` | Previous full day |
+| `--weekly` | Previous full week (Monday to Sunday) |
+| `--monthly` | Previous full month |
+| `--seasonal` | Previous full season (see [seasons](#production-github-actions)) |
+| `--yearly` | Previous full calendar year |
+| `--hourly` | Last 3 full hours. For repair and debugging only; scheduled runs use `--recent`. |
+
+Don't combine `startTime` / `endTime` with the `--daily` … `--yearly` shortcuts.
+
+**Operations and options**
+
+| Flag | Description |
+| --- | --- |
+| `-o`, `--op`, `--ops` | **Required.** One or more operations from [`operations.yml`](./operations.yml) |
+| `-f`, `--fetch` | Fetch new data for `--historical` runs. Without it, the most recently fetched `{metric}-raw-measurements.csv` is reused, which is handy for debugging the clean and merge stages without spending a historical request. |
+| `-c`, `--clean`, `-m`, `--merge` | Reserved. All stages currently run on every invocation. |
+
+**Maintenance**
+
+| Flag | Description |
+| --- | --- |
+| `-b`, `--backup` | Copy the current Parquet datasets to `chicago-aq/backups/<UTC timestamp>/` and exit |
+| `-L`, `--locations <path>` | Merge extra columns (e.g. `community`, `zip`, `ward`) from a local `locations.parquet` into the locations dataset and exit |
+
+## Operations
+
+Operations are defined in [`operations.yml`](./operations.yml). The key of each entry is the metric name and determines the output file name (`{metric}.parquet.brotli`). The comment block at the top of that file documents every field.
+
+| Operation | Source metric | Cleaning script | Status |
+| --- | --- | --- | --- |
+| `nowcast_aqi` | `pm2_5ConcMassNowcastUsEpaAqi` (hourly PM2.5 NowCast AQI) | `scripts/clarity_qa_qc.R` | Active |
+| `clarity_pm25` | `pm2_5ConcMass1HourMean` (hourly PM2.5, cleaned by Clarity) | `scripts/clarity_qa_qc.R` | Active |
+| `clarity_no2` | `no2Conc1HourMean` (hourly NO2, cleaned by Clarity) | `scripts/clarity_qa_qc.R` | Active |
+| `mean_pm25` | Per-minute PM2.5 with internal temperature/humidity | `scripts/pm25_qa_qc.R` | Inactive, pending an updated cleaning script from UIC |
+
+`scripts/clarity_qa_qc.R` does no additional cleaning. It aggregates Clarity's hourly values into daily, weekly, monthly, seasonal and yearly averages using the thresholds above. `scripts/pm25_qa_qc.R` expects `pm2_5ConcMassIndividual`, `relHumidInternalIndividual` and `temperatureInternalIndividual`.
+
+To add a new metric, add an entry to `operations.yml`, add its name to `all_operations` in [`src/main.py`](./src/main.py), and add it to the `--op` list in each workflow under [`.github/workflows/`](./.github/workflows/).
+
+## Output datasets
+
+All datasets live under `s3://chicago-aq/current/` and are publicly downloadable:
+
+| File | Contents |
+| --- | --- |
+| [`nowcast_aqi.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/nowcast_aqi.parquet.brotli) | NowCast AQI values |
+| [`clarity_pm25.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/clarity_pm25.parquet.brotli) | PM2.5 values |
+| [`clarity_no2.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/clarity_no2.parquet.brotli) | NO2 values |
+| [`locations.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/locations.parquet.brotli) | Sensor metadata |
+| `{metric}.index.json` (e.g. [`nowcast_aqi.index.json`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/nowcast_aqi.index.json)) | First row index of each `type` in that metric's dataset |
+
+Parquet files use [Brotli compression](https://parquet.apache.org/docs/file-format/data-pages/compression/) to keep downloads small for the dashboard. When a dataset already exists, new rows are merged into it rather than replacing it.
+
+### Metric datasets (`{metric}.parquet.brotli`)
+
+One row per time period, one column per sensor (`datasourceId`). The `type` column is one of `hour`, `day`, `week`, `month`, `season` or `year`, and `date` labels the period (e.g. `2026-01-01 04:00:00`, `2026-W06`, `2026-01`). Rows are sorted with the latest hourly data first, which makes the dashboard's initial load fast.
+
+```
 datasourceId   type                 date  DACZY2913  ...  DZLAV7766  DZTFU6199  DZUWB2477
 0             month              2026-01  13.263748  ...  14.957234  17.036295  23.073780
 5              week             2026-W06  22.814504  ...  28.335486  31.677738  33.831081
-4              week             2026-W05   7.020174  ...   9.402333  13.721105  24.269538
-3              week             2026-W04   7.042138  ...        NaN        NaN        NaN
-2              week             2026-W03   8.427384  ...   8.194707   9.966354  13.482440
-..              ...                  ...        ...  ...        ...        ...        ...
-49             hour  2026-01-01 04:00:00   3.963333  ...   3.640000   8.830000   6.770000
-48             hour  2026-01-01 03:00:00   6.847500  ...   8.086667  10.962500  10.385000
-47             hour  2026-01-01 02:00:00   9.153333  ...  13.365000  21.553333  16.566667
+...
 46             hour  2026-01-01 01:00:00  14.027500  ...  19.863333  19.992500  22.990000
-45             hour           2026-01-01  19.163333  ...  20.497500  28.845000  30.080000
-
-[986 rows x 281 columns]
 ```
 
-These Parquet files are publicly available for download in our S3 bucket:
-* [nowcast_aqi.parquet.brotli](https://s3.us-east-2.amazonaws.com/chicago-aq/current/nowcast_aqi.parquet.brotli)
-* [clarity_pm25.parquet.brotli](https://s3.us-east-2.amazonaws.com/chicago-aq/current/clarity_pm25.parquet.brotli)
-* [clarity_no2.parquet.brotli](https://s3.us-east-2.amazonaws.com/chicago-aq/current/clarity_no2.parquet.brotli)
+### Index files (`{metric}.index.json`)
 
+A JSON map of `type` to the first row index where that type occurs, so clients can read just the slice they need. Indexes can differ between metrics, because not every metric has the same number of rows.
 
-## Local Testing Using MinIO
-Edit `.env` to also update the `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`
+### Locations (`locations.parquet.brotli`)
 
-(Optional) start up a local MinIO instance for free testing:
+One row per sensor: `datasourceId`, `sourceId`, `currentSourceId`, `sourceType`, `locationLatitude`, `locationLongitude`, `name`, `group` and `tags` from Clarity, plus `community`, `comarea` (community area number), `ward` and `zip` columns that the pipeline adds through spatial joins against Chicago boundary files (Clarity doesn't provide them).
+
+```
+    datasourceId  sourceId currentSourceId  ...               name  group     tags
+0      DACZY2913  A3KT6T74        A3KT6T74  ...      Rogers Park 2   None       []
+276    DZKWB0839  ANNVFLYT        ANNVFLYT  ...        East Side 2   None  [ComEd]
+```
+
+### Other objects
+
+- `chicago-aq/.lock`: a temporary lock file that exists while a run is writing to the bucket, so concurrent runs don't collide. If a run crashes and leaves it behind, delete it manually.
+- `chicago-aq/backups/<timestamp>/`: snapshots created by `--backup`.
+
+## Local testing with MinIO
+
+You can test the full pipeline for free against a local [MinIO](https://min.io/) server instead of AWS S3.
+
+1. In `.env`, uncomment `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` and point the pipeline at MinIO using the same values:
+
+   ```
+   MINIO_ROOT_USER=minioadmin
+   MINIO_ROOT_PASSWORD=minioadmin
+   S3_ACCESS_KEY=minioadmin
+   S3_SECRET_KEY=minioadmin
+   S3_ENDPOINT_URL=http://localhost:9000
+   ```
+
+2. Start MinIO. This also creates the bucket and makes it publicly downloadable:
+
+   ```bash
+   docker compose up -d
+   ```
+
+3. Run any pipeline command from [Running the pipeline](#running-the-pipeline).
+
+The S3 API is served on port 9000. To browse your data, open the MinIO console at http://localhost:9001 and log in with `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`.
+
+To point a local copy of the [dashboard](https://github.com/healthyregions/chi-air) at MinIO, set `REACT_APP_S3_ENDPOINT_URL=http://localhost:9000` there.
+
+## Production (GitHub Actions)
+
+In production, the pipeline runs on a schedule with GitHub Actions. Each workflow pulls the published Docker image and runs it with the `CLARITY_API_TOKEN`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` repository secrets.
+
+| Workflow | File | Schedule (UTC) | Command |
+| --- | --- | --- | --- |
+| `recent-hourly` | [`recent.yml`](.github/workflows/recent.yml) | Every 20 minutes, starting at :45 | `--recent` |
+| `historical-daily` | [`daily.yml`](.github/workflows/daily.yml) | Daily at 01:30 | `--historical --daily --fetch` |
+| `historical-weekly` | [`weekly.yml`](.github/workflows/weekly.yml) | Mondays at 01:30 | `--historical --weekly --fetch` |
+| `historical-monthly` | [`monthly.yml`](.github/workflows/monthly.yml) | 1st of each month at 01:30 | `--historical --monthly --fetch` |
+| `historical-seasonal` | [`seasonal.yml`](.github/workflows/seasonal.yml) | Manual only (schedule disabled) | `--historical --seasonal --fetch` |
+| `historical-yearly` | [`yearly.yml`](.github/workflows/yearly.yml) | January 1st at 01:30 | `--historical --yearly --fetch` |
+
+Seasons are labeled `YYYY-S1` … `YYYY-S4`:
+
+| Label | Season | Dates |
+| --- | --- | --- |
+| S1 | Spring | Mar 21 – Jun 21 |
+| S2 | Summer | Jun 21 – Sep 23 |
+| S3 | Fall | Sep 23 – Dec 21 |
+| S4 | Winter | Dec 21 – Mar 21 |
+
+### Running a workflow manually
+
+1. Open the [Actions tab](https://github.com/healthyregions/clarity-aq-pipeline/actions).
+2. Select a workflow from the list on the left.
+3. Click **Run workflow**, choose a branch (usually `main`), then click the green **Run workflow** button.
+4. Refresh the page to see the new run, and click it to follow its progress and logs.
+
+### Docker image
+
+The [`docker-build`](.github/workflows/docker.yml) workflow builds the pipeline image (`linux/amd64`):
+
+- On pull requests, it builds and pushes to GHCR (tagged `pr-<number>`) to make sure the image still builds.
+- On pushes to `main` that change the image (`Dockerfile`, `environment.yml`, `src/`, R scripts), it pushes `ghcr.io/healthyregions/clarity-aq-pipeline:latest` and the same image to AWS ECR (`our-air/clarity-aq-pipeline`).
+- On published releases, it adds semantic version tags (e.g. `1.0.0` and `1.0`) in both registries.
+
+## Repository layout
+
+```
+.
+├── src/                    # Python pipeline (entry point: main.py)
+│   ├── clarity.py          #   Clarity API client
+│   ├── recent.py           #   Recent Measurements
+│   ├── historical.py       #   Historical Measurements reports
+│   ├── s3.py               #   S3/MinIO dataset reads, merges, locking, backups
+│   ├── utils.py            #   Date ranges, R invocation, dataset merging
+│   └── config.py           #   Environment configuration
+├── scripts/                # R cleaning and time-averaging scripts
+├── operations.yml          # Operation (metric) definitions
+├── data-gathering/         # One-off helper for sensor siting spreadsheets (see below)
+├── sample-data/            # Sample Clarity export and location GeoJSON
+├── .github/workflows/      # Scheduled pipeline runs and Docker image builds
+├── Dockerfile              # rocker/tidyverse + micromamba image
+├── docker-compose.yml      # `aq` pipeline service + local MinIO
+└── environment.yml         # Pinned Python dependencies
+```
+
+### `data-gathering/`
+
+A standalone helper used during sensor deployment planning. It fills in the CDOT light pole IDs, addresses and coordinates for priority 1–5 candidate sites in a spreadsheet of EPA grid points, using a light pole master list. It isn't part of the scheduled pipeline.
+
 ```bash
-docker compose up -d
+cd data-gathering/
+cp .env.example .env    # adjust input/output paths under ./data/ if needed
+docker compose run --rm gatherdata
 ```
 
-This will start up MinIO on port 9000 which you can access using your browser: http://localhost:9000
+## Resources
 
-You should be able to log in using the user / password supplied above. Default: `minioadmin` / `minioadmin`
-
-You will the need to set the following in `.env`:
-```
-S3_ACCESS_KEY=MINIO_ROOT_USER
-S3_SECRET_KEY=MINIO_ROOT_PASSWORD
-S3_ENDPOINT_URL=http://localhost:9000
-```
-
-Then run the same pipeline command that you would normally run.
-
-
-## GitHub Actions (Production)
-The production process is run automatically on a schedule, but it can be triggered manually for early testing as well.
-
-Navigate to https://github.com/healthyregions/clarity-aq-pipeline/actions
-
-From here, you can choose from the available operations on the left side to manually Run a Workflow :+1:
-
-After choosing your pipeline operation, on the right side you should see a "Run workflow" button - click this!
-
-You should see a dialog open allowing you to choose which branch to run the workflow on - choose `main` unless you are working on a different branch
-
-After selecting the branch, click the green "Run workflow" button at the button of the dialog
-
-Either refresh the page or wait a few seconds, and you should see a new Run appear in the list :tada:
-
-You can click on this run to drill down and see the progress and log out
+- [Clarity API guide](https://api-guide.clarity.io/)
+- [Open Air Chicago](https://www.chicago.gov/city/en/depts/cdph/supp_info/Environment/open-air-chicago.html) (Chicago Department of Public Health)
+- [Our Air dashboard source](https://github.com/healthyregions/chi-air)
+- `sample-data/Clarity_sample_data-40k.csv`: a sample Clarity export in the [csv-wide](https://api-guide.clarity.io/v2/measurements/recent-datasource-measurements/#csv-wide) format, truncated to about 40k rows
