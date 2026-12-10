@@ -52,8 +52,8 @@ def main(args):
 
         sys.exit(0)
 
-    if (args.startTime or args.endTime) and (args.weekly or args.monthly or args.weekly or args.yearly):
-        log.error('Cannot use startTime or endTime with time-averaging. Specify either startTime/endTime OR --weekly / --monthly / --seasonal / --yearly')
+    if (args.startTime or args.endTime) and (args.hourly or args.daily or args.weekly or args.monthly or args.seasonal or args.yearly):
+        log.error('Cannot use startTime or endTime with time-averaging. Specify either startTime/endTime OR --hourly / --daily / --weekly / --monthly / --seasonal / --yearly')
         sys.exit(100)
 
     # Sanity check - make sure that fetch was provided either --recent or --historical
