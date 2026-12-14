@@ -107,14 +107,18 @@ class S3API(object):
         df = merged_df.reset_index()
         index_path = f'{S3_BUCKET_NAME}/current/{metric_name}.index.json'
         log.debug(f'Writing {index_path}...')
-        index = json.dumps({
-            'hour': (df['type'] == 'hour').idxmax(),
-            'day': (df['type'] == 'day').idxmax(),
-            'week': (df['type'] == 'week').idxmax(),
-            'month': (df['type'] == 'month').idxmax(),
-            'season': (df['type'] == 'season').idxmax(),
-            'year': (df['type'] == 'year').idxmax()
-        })
+
+        # Rows are sorted by type (year, season, month, week, day, hour). If a type has no rows yet,
+        # point it at the row where it would start, so its range is empty instead of failing
+        # (idxmax raises on an empty frame and silently returns 0 when a type is missing).
+        type_order = ['year', 'season', 'month', 'week', 'day', 'hour']
+        types = df['type'].astype(str)
+        positions = {}
+        for rank, type_name in enumerate(type_order):
+            matches = (types == type_name).to_numpy().nonzero()[0]
+            positions[type_name] = int(matches[0]) if len(matches) > 0 \
+                else int(types.isin(type_order[:rank]).sum())
+        index = json.dumps({type_name: positions[type_name] for type_name in ['hour', 'day', 'week', 'month', 'season', 'year']})
 
         try:
             self.write_file(path=index_path, contents=index, overwrite=True)
