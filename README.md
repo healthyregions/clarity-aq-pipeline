@@ -2,7 +2,7 @@
 
 Data pipeline for the [Open Air Chicago](https://www.chicago.gov/city/en/depts/cdph/supp_info/Environment/open-air-chicago.html) air quality sensor network.
 
-The pipeline fetches measurements from the [Clarity](https://www.clarity.io/) REST API v2, runs quality-control and time-averaging with R scripts, and merges the results into public Parquet datasets in Amazon S3. These datasets power the [Our Air](https://github.com/healthyregions/chi-air) Chicago community dashboard.
+The pipeline fetches measurements from the [Clarity](https://www.clarity.io/) REST API v2, runs quality-control and time-averaging with R scripts, and merges the results into public Parquet datasets in Amazon S3. It can also fetch the same metrics from US EPA regulatory monitors through the [AirNow API](https://docs.airnowapi.org/), so the two networks can be compared. These datasets power the [Our Air](https://github.com/healthyregions/chi-air) Chicago community dashboard.
 
 - [How it works](#how-it-works)
 - [Getting started](#getting-started)
@@ -20,6 +20,7 @@ The pipeline fetches measurements from the [Clarity](https://www.clarity.io/) RE
 ```mermaid
 flowchart LR
     A[Clarity API v2] -->|fetch| B["{metric}-raw-measurements.csv"]
+    A2[EPA AirNow API] -->|"fetch (airnow_* operations)"| B
     B -->|drop rows with qcAssessment = invalid| C[R cleaning script]
     C -->|hourly, daily, weekly, monthly, seasonal, yearly averages| D["{metric}-measurements.csv"]
     D -->|pivot + merge| E[("S3: chicago-aq/current/")]
@@ -28,7 +29,7 @@ flowchart LR
 
 For each requested operation (metric), the pipeline always runs three stages in order:
 
-1. **Fetch** new measurements from the Clarity API.
+1. **Fetch** new measurements from the operation's source: the Clarity API (default) or the AirNow API (operations with `source: airnow`; see [AirNow operations](#airnow-operations)).
    - `--recent` uses Clarity's Recent Measurements endpoint (a fast cache holding roughly the past 24 hours).
    - `--historical` requests a Historical Measurements report and polls until it is ready. These requests are expensive for Clarity and limited to about 30 every 24 hours, so use them sparingly.
    - Sensor locations are returned alongside the measurements. The pipeline also queries the Datasources API for each sensor's name, group and tags, and merges all of it into `locations.parquet.brotli`.
@@ -56,6 +57,7 @@ For each requested operation (metric), the pipeline always runs three stages in 
 - **Recommended:** Docker Engine (Linux) or Docker Desktop (macOS / Windows)
 - **For local development without Docker:** Conda (or Mamba) and R with the `dplyr`, `slider`, `jsonlite` and `arrow` packages
 - A Clarity API key, and S3 credentials with write access to the target bucket (or a local MinIO instance; see [below](#local-testing-with-minio))
+- Optional: a free [AirNow API key](https://docs.airnowapi.org/) for the `airnow_*` operations
 
 ### Clone and configure
 
@@ -65,7 +67,7 @@ cd clarity-aq-pipeline/
 cp .env.example .env
 ```
 
-Edit `.env` and set at least `CLARITY_API_KEY`, `S3_ACCESS_KEY` and `S3_SECRET_KEY`. Never commit `.env`.
+Edit `.env` and set at least `CLARITY_API_KEY`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` (and `AIRNOW_API_KEY` for the AirNow operations). Never commit `.env`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -74,6 +76,11 @@ Edit `.env` and set at least `CLARITY_API_KEY`, `S3_ACCESS_KEY` and `S3_SECRET_K
 | `CLARITY_ORG_NAME` | `cityof58A9` | Clarity organization to query |
 | `CLARITY_USE_CONTINUATION_TOKEN` | `false` | Use [continuation tokens](https://api-guide.clarity.io/v2/measurements/recent-datasource-measurements/#continuations) for recent measurements |
 | `CLARITY_REPORT_ID` | | Resume polling an in-progress historical report instead of requesting a new one |
+| `AIRNOW_API_KEY` | | AirNow API key. Required only for `airnow_*` operations |
+| `AIRNOW_BBOX` | `-87.95,41.64,-87.52,42.03` | Bounding box (`minLon,minLat,maxLon,maxLat`) to search for EPA monitors |
+| `AIRNOW_CITY_ONLY` | `true` | Keep only monitors inside a City of Chicago community area |
+| `AIRNOW_MAX_HOURS_PER_REQUEST` | `72` | Longer date ranges are split into AirNow requests of this many hours |
+| `AIRNOW_HOSTNAME` | `https://www.airnowapi.org` | AirNow API base URL |
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | | **Required.** S3 (or MinIO) credentials |
 | `S3_BUCKET_NAME` | `chicago-aq` | Destination bucket |
 | `S3_REGION` | `us-east-2` | AWS region (ignored when `S3_ENDPOINT_URL` is set) |
@@ -93,7 +100,7 @@ Build the image:
 docker compose build aq
 ```
 
-The `src/` and `scripts/` folders are mounted into the container, so code changes take effect without a rebuild. If you change `environment.yml`, `operations.yml` or the `Dockerfile`, rebuild the image (or add `--build` to any `docker compose run` command).
+The `src/` and `scripts/` folders and `operations.yml` are mounted into the container, so changes to them take effect without a rebuild. If you change `environment.yml` or the `Dockerfile`, rebuild the image (or add `--build` to any `docker compose run` command).
 
 Each of these commands runs all three stages for the `nowcast_aqi`, `clarity_pm25` and `clarity_no2` operations:
 
@@ -116,6 +123,13 @@ docker compose run --rm -it aq --recent '2026-01-01T00:00:00Z' --op nowcast_aqi 
 
 # Custom range: 2026-01-01T00:00:00Z to 2026-02-01T00:00:00Z
 docker compose run --rm -it aq --historical --fetch '2026-01-01T00:00:00Z' '2026-02-01T00:00:00Z' --op nowcast_aqi clarity_pm25 clarity_no2
+```
+
+The same commands work for the AirNow operations:
+
+```bash
+docker compose run --rm -it aq --recent --op airnow_aqi airnow_pm25 airnow_no2
+docker compose run --rm -it aq --historical --daily --fetch --op airnow_aqi airnow_pm25 airnow_no2
 ```
 
 Intermediate CSV files are written to `./data/` on the host.
@@ -191,10 +205,26 @@ Operations are defined in [`operations.yml`](./operations.yml). The key of each 
 | `clarity_pm25` | `pm2_5ConcMass1HourMean` (hourly PM2.5, cleaned by Clarity) | `scripts/clarity_qa_qc.R` | Active |
 | `clarity_no2` | `no2Conc1HourMean` (hourly NO2, cleaned by Clarity) | `scripts/clarity_qa_qc.R` | Active |
 | `mean_pm25` | Per-minute PM2.5 with internal temperature/humidity | `scripts/pm25_qa_qc.R` | Inactive, pending an updated cleaning script from UIC |
+| `airnow_aqi` | AirNow PM2.5 `AQI` (NowCast), comparable to `nowcast_aqi` | `scripts/clarity_qa_qc.R` | Active once `AIRNOW_API_KEY` is set |
+| `airnow_pm25` | AirNow PM2.5 `RawConcentration` (1-hour average, μg/m³), comparable to `clarity_pm25` | `scripts/clarity_qa_qc.R` | Active once `AIRNOW_API_KEY` is set |
+| `airnow_no2` | AirNow NO2 `RawConcentration`, falling back to `Value` (ppb), comparable to `clarity_no2` | `scripts/clarity_qa_qc.R` | Active once `AIRNOW_API_KEY` is set |
 
 `scripts/clarity_qa_qc.R` does no additional cleaning. It aggregates Clarity's hourly values into daily, weekly, monthly, seasonal and yearly averages using the thresholds above. `scripts/pm25_qa_qc.R` expects `pm2_5ConcMassIndividual`, `relHumidInternalIndividual` and `temperatureInternalIndividual`.
 
-To add a new metric, add an entry to `operations.yml`, add its name to `all_operations` in [`src/main.py`](./src/main.py), and add it to the `--op` list in each workflow under [`.github/workflows/`](./.github/workflows/).
+### AirNow operations
+
+The `airnow_*` operations fetch hourly data from US EPA regulatory monitors in Chicago. They're defined with `source: airnow`, `airnowParameter` (`PM25` or `NO2`) and `airnowFields` (the AirNow value fields to use, in order of preference). They go through the same fetch, clean and merge stages as the Clarity operations and produce files in exactly the same format, so the dashboard can switch networks by swapping the metric name.
+
+- One AirNow request per 72 hours of data is shared by all `airnow_*` operations in a run.
+- Each EPA site becomes one column, keyed as `datasourceId = AIRNOW_{AQS site code}`.
+- EPA sites are merged into `locations.parquet.brotli` with `sourceType = 'AIRNOW'`. Clarity sensors use `CLARITY_NODE`.
+- Only sites inside a City of Chicago community area are kept (`AIRNOW_CITY_ONLY`), searched within `AIRNOW_BBOX`.
+- AirNow labels an hour by its start. The pipeline relabels it by its end, to match Clarity's `endOfPeriod`.
+- AirNow has no `qcAssessment`, so missing or invalid values (negative sentinels such as `-999`) are discarded instead.
+
+### Adding an operation
+
+Add an entry to `operations.yml`, add its name to `all_operations` in [`src/main.py`](./src/main.py), and add it to the `--op` list in each workflow under [`.github/workflows/`](./.github/workflows/).
 
 ## Output datasets
 
@@ -205,7 +235,8 @@ All datasets live under `s3://chicago-aq/current/` and are publicly downloadable
 | [`nowcast_aqi.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/nowcast_aqi.parquet.brotli) | NowCast AQI values |
 | [`clarity_pm25.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/clarity_pm25.parquet.brotli) | PM2.5 values |
 | [`clarity_no2.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/clarity_no2.parquet.brotli) | NO2 values |
-| [`locations.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/locations.parquet.brotli) | Sensor metadata |
+| `airnow_aqi.parquet.brotli`, `airnow_pm25.parquet.brotli`, `airnow_no2.parquet.brotli` | AirNow equivalents of the three metrics above. Published once the `AIRNOW_API_KEY` secret is configured. |
+| [`locations.parquet.brotli`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/locations.parquet.brotli) | Sensor and monitor metadata |
 | `{metric}.index.json` (e.g. [`nowcast_aqi.index.json`](https://s3.us-east-2.amazonaws.com/chicago-aq/current/nowcast_aqi.index.json)) | First row index of each `type` in that metric's dataset |
 
 Parquet files use [Brotli compression](https://parquet.apache.org/docs/file-format/data-pages/compression/) to keep downloads small for the dashboard. When a dataset already exists, new rows are merged into it rather than replacing it.
@@ -228,7 +259,7 @@ A JSON map of `type` to the first row index where that type occurs, so clients c
 
 ### Locations (`locations.parquet.brotli`)
 
-One row per sensor: `datasourceId`, `sourceId`, `currentSourceId`, `sourceType`, `locationLatitude`, `locationLongitude`, `name`, `group` and `tags` from Clarity, plus `community`, `comarea` (community area number), `ward` and `zip` columns that the pipeline adds through spatial joins against Chicago boundary files (Clarity doesn't provide them).
+One row per Clarity sensor or EPA monitor (`sourceType` is `CLARITY_NODE` or `AIRNOW`): `datasourceId`, `sourceId`, `currentSourceId`, `sourceType`, `locationLatitude`, `locationLongitude`, `name`, `group` and `tags` from Clarity, plus `community`, `comarea` (community area number), `ward` and `zip` columns that the pipeline adds through spatial joins against Chicago boundary files (Clarity doesn't provide them).
 
 ```
     datasourceId  sourceId currentSourceId  ...               name  group     tags
@@ -271,6 +302,8 @@ To point a local copy of the [dashboard](https://github.com/healthyregions/chi-a
 
 In production, the pipeline runs on a schedule with GitHub Actions. Each workflow pulls the published Docker image and runs it with the `CLARITY_API_TOKEN`, `S3_ACCESS_KEY` and `S3_SECRET_KEY` repository secrets.
 
+Each workflow also runs the same command for `airnow_aqi airnow_pm25 airnow_no2` in a second step. That step is skipped unless an `AIRNOW_API_KEY` repository secret is configured.
+
 | Workflow | File | Schedule (UTC) | Command |
 | --- | --- | --- | --- |
 | `recent-hourly` | [`recent.yml`](.github/workflows/recent.yml) | Every 20 minutes, starting at :45 | `--recent` |
@@ -301,7 +334,7 @@ Seasons are labeled `YYYY-S1` … `YYYY-S4`:
 The [`docker-build`](.github/workflows/docker.yml) workflow builds the pipeline image (`linux/amd64`):
 
 - On pull requests, it builds and pushes to GHCR (tagged `pr-<number>`) to make sure the image still builds.
-- On pushes to `main` that change the image (`Dockerfile`, `environment.yml`, `src/`, R scripts), it pushes `ghcr.io/healthyregions/clarity-aq-pipeline:latest` and the same image to AWS ECR (`our-air/clarity-aq-pipeline`).
+- On pushes to `main` that change the image (`Dockerfile`, `environment.yml`, `operations.yml`, `src/`, R scripts), it pushes `ghcr.io/healthyregions/clarity-aq-pipeline:latest` and the same image to AWS ECR (`our-air/clarity-aq-pipeline`).
 - On published releases, it adds semantic version tags (e.g. `1.0.0` and `1.0`) in both registries.
 
 ## Repository layout
@@ -310,6 +343,7 @@ The [`docker-build`](.github/workflows/docker.yml) workflow builds the pipeline 
 .
 ├── src/                    # Python pipeline (entry point: main.py)
 │   ├── clarity.py          #   Clarity API client
+│   ├── airnow.py           #   US EPA AirNow API client
 │   ├── recent.py           #   Recent Measurements
 │   ├── historical.py       #   Historical Measurements reports
 │   ├── s3.py               #   S3/MinIO dataset reads, merges, locking, backups
@@ -338,6 +372,7 @@ docker compose run --rm gatherdata
 ## Resources
 
 - [Clarity API guide](https://api-guide.clarity.io/)
+- [AirNow API documentation](https://docs.airnowapi.org/)
 - [Open Air Chicago](https://www.chicago.gov/city/en/depts/cdph/supp_info/Environment/open-air-chicago.html) (Chicago Department of Public Health)
 - [Our Air dashboard source](https://github.com/healthyregions/chi-air)
 - `sample-data/Clarity_sample_data-40k.csv`: a sample Clarity export in the [csv-wide](https://api-guide.clarity.io/v2/measurements/recent-datasource-measurements/#csv-wide) format, truncated to about 40k rows
