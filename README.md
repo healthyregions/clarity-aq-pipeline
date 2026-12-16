@@ -47,6 +47,7 @@ For each requested operation (metric), the pipeline always runs three stages in 
      | seasonal | > 60 valid days            |
      | yearly   | > 220 valid days           |
 
+   - Daily, weekly, monthly, seasonal and yearly averages are then kept only if their whole period is inside the date range this run fetched. For example, a monthly run for September 2026 doesn't write week 2026-W36 (Aug 31 – Sep 6), because it only fetched 6 of that week's days. Without this, a partial average could pass the validity threshold and overwrite the complete one already stored. Hourly rows are always kept.
    - Writes `{metric}-measurements.csv` to `LOCAL_OUTPUT_DIR`.
 3. **Merge** the cleaned measurements into the existing Parquet dataset in S3 (or MinIO), and update the matching `{metric}.index.json`.
 

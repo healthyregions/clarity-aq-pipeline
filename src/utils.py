@@ -6,9 +6,10 @@ import traceback
 from decimal import Decimal
 
 # timedelta for microseconds/days/hours, relativedelta for months/years
-from datetime import datetime, UTC, timedelta
+from datetime import date, datetime, UTC, timedelta
 from typing import Any, Optional
 
+from dateutil.parser import isoparse
 from dateutil.relativedelta import relativedelta
 
 import duckdb
@@ -23,6 +24,87 @@ pd.options.future.infer_string = False
 
 def isoformat(dt):
     return dt.strftime('%Y-%m-%dT%H:%M:%S.000Z')
+
+
+# Season label suffix => (start month, number of months). Winter starts in December of the
+# PREVIOUS year (e.g. 2027-winter = Dec 2026 - Feb 2027), matching scripts/*_qa_qc.R
+SEASON_MONTHS = {'spring': (3, 3), 'summer': (6, 3), 'autumn': (9, 3), 'fall': (9, 3), 'winter': (12, 3)}
+
+
+# Given an averaging type and its date label, return the (first day, last day) of that period,
+# or None if the label can't be parsed (or the type isn't an averaged period, e.g. 'hour')
+#   day    => 2026-01-01        week   => 2026-W06 (ISO week)
+#   month  => 2026-01           season => 2026-spring, 2027-winter
+#   year   => 2026
+def get_period_bounds(period_type: str, label) -> Optional[tuple[date, date]]:
+    label = str(label).strip()
+    try:
+        if period_type == 'day':
+            first = date.fromisoformat(label[:10])
+            return first, first
+        if period_type == 'week':
+            year, week = label.split('-W')
+            first = date.fromisocalendar(int(year), int(week), 1)
+            return first, first + timedelta(days=6)
+        if period_type == 'month':
+            year, month = label.split('-')[:2]
+            first = date(int(year), int(month), 1)
+            return first, first + relativedelta(months=1) - timedelta(days=1)
+        if period_type == 'season':
+            year, season = label.split('-')
+            start_month, n_months = SEASON_MONTHS[season.lower()]
+            first = date(int(year) - 1 if season.lower() == 'winter' else int(year), start_month, 1)
+            return first, first + relativedelta(months=n_months) - timedelta(days=1)
+        if period_type == 'year':
+            year = int(float(label))
+            return date(year, 1, 1), date(year, 12, 31)
+    except (ValueError, KeyError):
+        return None
+    return None
+
+
+# Return the first and last calendar days (UTC) that lie entirely within [start_time, end_time].
+#   start_time / end_time are ISO 8601 strings; end_time=None means "now"
+#   end_time may be inclusive (e.g. 2026-01-31T23:59:59.000Z) or exclusive (e.g. 2026-02-01T00:00:00Z)
+def get_fully_covered_days(start_time: str, end_time: Optional[str]) -> tuple[date, date]:
+    start = isoparse(start_time)
+    end = isoparse(end_time) if end_time else datetime.now(UTC)
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=UTC)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=UTC)
+    start, end = start.astimezone(UTC), end.astimezone(UTC)
+
+    start_midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    first_day = start.date() if start == start_midnight else start.date() + timedelta(days=1)
+    # Allow up to 1s short of midnight, since end times are written as 23:59:59.000Z
+    last_day = (end + timedelta(seconds=1)).date() - timedelta(days=1)
+    return first_day, last_day
+
+
+# Drop averaged rows (day / week / month / season / year) whose period is not entirely inside the
+# range of data that was fetched for this run. Otherwise a run that only fetched part of a period
+# (e.g. a monthly run that starts on a Tuesday holds 6 of that week's 7 days) would pass the R
+# script's validity threshold and then overwrite the complete average already stored in S3.
+# Hourly rows are always kept. Rows with an unrecognized type or label are kept as-is.
+def drop_partial_periods(measurements_df: DataFrame, start_time: str, end_time: Optional[str]) -> DataFrame:
+    first_day, last_day = get_fully_covered_days(start_time, end_time)
+
+    def is_fully_covered(row):
+        if row['type'] == 'hour':
+            return True
+        bounds = get_period_bounds(row['type'], row['date'])
+        if bounds is None:
+            return True
+        return first_day <= bounds[0] and bounds[1] <= last_day
+
+    keep = measurements_df.apply(is_fully_covered, axis=1) if len(measurements_df) else pd.Series([], dtype=bool)
+    dropped = measurements_df[~keep]
+    if len(dropped) > 0:
+        summary = dropped.groupby('type', observed=True)['date'].unique()
+        for period_type, labels in summary.items():
+            log.info(f'  Dropping partial {period_type} averages not fully inside {first_day} - {last_day}: {sorted(map(str, labels))}')
+    return measurements_df[keep]
 
 # Use now's date to find start hour 3+ hours ago and the end of the current hour
 #   Used for --recent
