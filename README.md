@@ -245,7 +245,7 @@ Parquet files use [Brotli compression](https://parquet.apache.org/docs/file-form
 
 ### Metric datasets (`{metric}.parquet.brotli`)
 
-One row per time period, one column per sensor (`datasourceId`). The `type` column is one of `hour`, `day`, `week`, `month`, `season` or `year`, and `date` labels the period (e.g. `2026-01-01 04:00:00`, `2026-01-01`, `2026-W06`, `2026-01`, `2026-summer`, `2026`). Rows are grouped by `type` (hourly rows first, then daily, weekly, monthly, seasonal and yearly), and sorted newest first within each type, which makes the dashboard's initial load fast. Sorting compares the `date` text, so season rows are in alphabetical rather than chronological order within a year (`winter`, `summer`, `spring`, `autumn`). Sort them by date range before displaying them in order.
+One row per time period, one column per sensor (`datasourceId`). The `type` column is one of `hour`, `day`, `week`, `month`, `season` or `year`, and `date` labels the period (e.g. `2026-01-01 04:00:00`, `2026-01-01`, `2026-W06`, `2026-01`, `2026-summer`, `2026`). Rows are grouped by `type` (hourly rows first, then daily, weekly, monthly, seasonal and yearly), and sorted newest first within each type, which makes the dashboard's initial load fast. Rows are ordered by when each period starts, so seasons are chronological too: `2027-spring` comes before `2027-winter` (Dec 2026 – Feb 2027).
 
 ```
 datasourceId   type                 date  DACZY2913  ...  DZLAV7766  DZTFU6199  DZUWB2477

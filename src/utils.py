@@ -461,9 +461,18 @@ def merge_new_data(existing_df, data_to_merge):
     sensor_columns = [col for col in merged_df.columns if col not in ['type', 'date']]
     merged_df[sensor_columns] = merged_df[sensor_columns].apply(pd.to_numeric, errors='coerce').astype('float64')
 
-    # Sort by type, then reverse sort by date for optimal retrieval of latest metrics
-    merged_df.sort_values(by=['type','date'], ascending=[False, False], inplace=True)
-    return merged_df
+    # Sort by type, then newest first within each type for optimal retrieval of latest metrics.
+    # Sort on when each period starts, not its label: season labels don't sort chronologically
+    # as text ("2027-winter" starts Dec 2026, before "2027-spring"). The label is the tiebreaker,
+    # so hours keep their order within a day and every other type keeps its existing order.
+    sort_keys = pd.DataFrame({
+        'type': merged_df['type'],
+        'period_start': [(bounds[0].isoformat() if (bounds := get_period_bounds(t, d)) else '')
+                         for t, d in zip(merged_df['type'].astype(str), merged_df['date'])],
+        'date': merged_df['date'],
+    }, index=merged_df.index)
+    order = sort_keys.sort_values(by=['type', 'period_start', 'date'], ascending=[False, False, False]).index
+    return merged_df.loc[order]
 
 
 def calculate_average(existing_df, start_date, end_date):
