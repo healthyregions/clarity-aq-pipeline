@@ -15,7 +15,7 @@ from historical import HistoricalMeasurements
 from recent import RecentMeasurements
 from s3 import S3API
 
-from utils import merge_temporal_averages_to_df, run_r_script, get_previous_week_dates, combine_dataset_rows, merge_new_data, get_current_3_hours_dates, get_previous_day_dates, get_previous_month_dates, get_previous_season_dates, get_previous_year_dates
+from utils import drop_partial_periods, merge_temporal_averages_to_df, run_r_script, get_previous_week_dates, combine_dataset_rows, merge_new_data, get_current_3_hours_dates, get_previous_day_dates, get_previous_month_dates, get_previous_season_dates, get_previous_year_dates
 
 
 logging.getLogger('config').setLevel(level=logging.getLevelName(LOGLEVEL))
@@ -70,8 +70,8 @@ def main(args):
 
         sys.exit(0)
 
-    if (args.startTime or args.endTime) and (args.weekly or args.monthly or args.weekly or args.yearly):
-        log.error('Cannot use startTime or endTime with time-averaging. Specify either startTime/endTime OR --weekly / --monthly / --seasonal / --yearly')
+    if (args.startTime or args.endTime) and (args.hourly or args.daily or args.weekly or args.monthly or args.seasonal or args.yearly):
+        log.error('Cannot use startTime or endTime with time-averaging. Specify either startTime/endTime OR --hourly / --daily / --weekly / --monthly / --seasonal / --yearly')
         sys.exit(100)
 
     # Sanity check - make sure that fetch was provided either --recent or --historical
@@ -120,6 +120,7 @@ def main(args):
                 # Recent Measurements
                 start_of_3_hours, _ = get_current_3_hours_dates()
                 start_time = args.startTime if args.startTime else start_of_3_hours
+                end_time = None  # recent measurements run until now
                 log.info(f'Fetching recent measurement data from: {AIRNOW_HOSTNAME if source == "airnow" else CLARITY_HOSTNAME}')
                 log.info(f'    Start time: {start_time}')
 
@@ -223,6 +224,10 @@ def main(args):
                     renameColumns = op_defn['postprocessing']['renameColumns']
                     if renameColumns is not None and len(renameColumns) > 0:
                         measurements_df.rename(columns=renameColumns, inplace=True)
+
+            # Only keep day/week/month/season/year averages whose whole period was fetched in this run,
+            # so a partial period never overwrites a complete average that is already stored
+            measurements_df = drop_partial_periods(measurements_df, start_time=start_time, end_time=end_time)
 
             log.info(f'Post-processing complete: {final_data_path}')
             #log.info(f'Computing temporal averages...')

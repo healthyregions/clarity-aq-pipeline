@@ -6,9 +6,10 @@ import traceback
 from decimal import Decimal
 
 # timedelta for microseconds/days/hours, relativedelta for months/years
-from datetime import datetime, UTC, timedelta
+from datetime import date, datetime, UTC, timedelta
 from typing import Any, Optional
 
+from dateutil.parser import isoparse
 from dateutil.relativedelta import relativedelta
 
 import duckdb
@@ -23,6 +24,87 @@ pd.options.future.infer_string = False
 
 def isoformat(dt):
     return dt.strftime('%Y-%m-%dT%H:%M:%S.000Z')
+
+
+# Season label suffix => (start month, number of months). Winter starts in December of the
+# PREVIOUS year (e.g. 2027-winter = Dec 2026 - Feb 2027), matching scripts/*_qa_qc.R
+SEASON_MONTHS = {'spring': (3, 3), 'summer': (6, 3), 'autumn': (9, 3), 'fall': (9, 3), 'winter': (12, 3)}
+
+
+# Given an averaging type and its date label, return the (first day, last day) of that period,
+# or None if the label can't be parsed (or the type isn't an averaged period, e.g. 'hour')
+#   day    => 2026-01-01        week   => 2026-W06 (ISO week)
+#   month  => 2026-01           season => 2026-spring, 2027-winter
+#   year   => 2026
+def get_period_bounds(period_type: str, label) -> Optional[tuple[date, date]]:
+    label = str(label).strip()
+    try:
+        if period_type == 'day':
+            first = date.fromisoformat(label[:10])
+            return first, first
+        if period_type == 'week':
+            year, week = label.split('-W')
+            first = date.fromisocalendar(int(year), int(week), 1)
+            return first, first + timedelta(days=6)
+        if period_type == 'month':
+            year, month = label.split('-')[:2]
+            first = date(int(year), int(month), 1)
+            return first, first + relativedelta(months=1) - timedelta(days=1)
+        if period_type == 'season':
+            year, season = label.split('-')
+            start_month, n_months = SEASON_MONTHS[season.lower()]
+            first = date(int(year) - 1 if season.lower() == 'winter' else int(year), start_month, 1)
+            return first, first + relativedelta(months=n_months) - timedelta(days=1)
+        if period_type == 'year':
+            year = int(float(label))
+            return date(year, 1, 1), date(year, 12, 31)
+    except (ValueError, KeyError):
+        return None
+    return None
+
+
+# Return the first and last calendar days (UTC) that lie entirely within [start_time, end_time].
+#   start_time / end_time are ISO 8601 strings; end_time=None means "now"
+#   end_time may be inclusive (e.g. 2026-01-31T23:59:59.000Z) or exclusive (e.g. 2026-02-01T00:00:00Z)
+def get_fully_covered_days(start_time: str, end_time: Optional[str]) -> tuple[date, date]:
+    start = isoparse(start_time)
+    end = isoparse(end_time) if end_time else datetime.now(UTC)
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=UTC)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=UTC)
+    start, end = start.astimezone(UTC), end.astimezone(UTC)
+
+    start_midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    first_day = start.date() if start == start_midnight else start.date() + timedelta(days=1)
+    # Allow up to 1s short of midnight, since end times are written as 23:59:59.000Z
+    last_day = (end + timedelta(seconds=1)).date() - timedelta(days=1)
+    return first_day, last_day
+
+
+# Drop averaged rows (day / week / month / season / year) whose period is not entirely inside the
+# range of data that was fetched for this run. Otherwise a run that only fetched part of a period
+# (e.g. a monthly run that starts on a Tuesday holds 6 of that week's 7 days) would pass the R
+# script's validity threshold and then overwrite the complete average already stored in S3.
+# Hourly rows are always kept. Rows with an unrecognized type or label are kept as-is.
+def drop_partial_periods(measurements_df: DataFrame, start_time: str, end_time: Optional[str]) -> DataFrame:
+    first_day, last_day = get_fully_covered_days(start_time, end_time)
+
+    def is_fully_covered(row):
+        if row['type'] == 'hour':
+            return True
+        bounds = get_period_bounds(row['type'], row['date'])
+        if bounds is None:
+            return True
+        return first_day <= bounds[0] and bounds[1] <= last_day
+
+    keep = measurements_df.apply(is_fully_covered, axis=1) if len(measurements_df) else pd.Series([], dtype=bool)
+    dropped = measurements_df[~keep]
+    if len(dropped) > 0:
+        summary = dropped.groupby('type', observed=True)['date'].unique()
+        for period_type, labels in summary.items():
+            log.info(f'  Dropping partial {period_type} averages not fully inside {first_day} - {last_day}: {sorted(map(str, labels))}')
+    return measurements_df[keep]
 
 # Use now's date to find start hour 3+ hours ago and the end of the current hour
 #   Used for --recent
@@ -100,11 +182,13 @@ def get_previous_month_dates():
     return isoformat(previous_month_start), isoformat(previous_month_end)
 
 
-# For simplicity, "season" is currently defined as a set of months
-#   S1 => Spring => March / April / May
-#   S2 => Summer => June / July / August
-#   S3 => Fall => September / October / November
-#   S4 => Winter => December / January / February
+# For simplicity, "season" is currently defined as a set of months (meteorological seasons, UTC).
+# The R scripts label these {year}-spring / -summer / -autumn / -winter, where December counts
+# toward the following year's winter (e.g. Dec 2026 - Feb 2027 => 2027-winter)
+#   spring => March / April / May
+#   summer => June / July / August
+#   autumn => September / October / November
+#   winter => December / January / February
 def get_seasonal_boundaries(date=datetime.now(UTC)):
     month_start = date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     month = month_start.month
@@ -116,7 +200,7 @@ def get_seasonal_boundaries(date=datetime.now(UTC)):
         'autumn': (datetime(year, 9, 1, tzinfo=UTC), datetime(year, 12, 1, tzinfo=UTC) - timedelta(microseconds=1)),
 
         # Winter may use last year or next year
-        #   month == 12 and day_of_month >= 21  =>  we are early in the winter, it will last until next year
+        #   month == 12  =>  we are early in the winter, it will last until next year
         #   month != 12 =>  we are late in the winter, it has gone on since last year
         'winter': (
             datetime(year if month == 12 else year - 1, 12, 1, tzinfo=UTC),
@@ -146,7 +230,9 @@ def get_previous_season_dates():
     # Arbitrarily subtract 2 days (any number > 1 will do)
     a_day_last_season = current_season_start - timedelta(days=2)
     previous_season = get_season(date=a_day_last_season)
-    (previous_season_start, previous_season_end) = seasonal_bounds[previous_season]
+    # Use the boundaries for the previous season's own date: in Jan/Feb, today's boundaries
+    # would put "autumn" in the current year (in the future) instead of last year
+    (previous_season_start, previous_season_end) = get_seasonal_boundaries(date=a_day_last_season)[previous_season]
 
     return isoformat(previous_season_start), isoformat(previous_season_end)
 
@@ -375,9 +461,18 @@ def merge_new_data(existing_df, data_to_merge):
     sensor_columns = [col for col in merged_df.columns if col not in ['type', 'date']]
     merged_df[sensor_columns] = merged_df[sensor_columns].apply(pd.to_numeric, errors='coerce').astype('float64')
 
-    # Sort by type, then reverse sort by date for optimal retrieval of latest metrics
-    merged_df.sort_values(by=['type','date'], ascending=[False, False], inplace=True)
-    return merged_df
+    # Sort by type, then newest first within each type for optimal retrieval of latest metrics.
+    # Sort on when each period starts, not its label: season labels don't sort chronologically
+    # as text ("2027-winter" starts Dec 2026, before "2027-spring"). The label is the tiebreaker,
+    # so hours keep their order within a day and every other type keeps its existing order.
+    sort_keys = pd.DataFrame({
+        'type': merged_df['type'],
+        'period_start': [(bounds[0].isoformat() if (bounds := get_period_bounds(t, d)) else '')
+                         for t, d in zip(merged_df['type'].astype(str), merged_df['date'])],
+        'date': merged_df['date'],
+    }, index=merged_df.index)
+    order = sort_keys.sort_values(by=['type', 'period_start', 'date'], ascending=[False, False, False]).index
+    return merged_df.loc[order]
 
 
 def calculate_average(existing_df, start_date, end_date):
