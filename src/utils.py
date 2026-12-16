@@ -148,7 +148,9 @@ def get_previous_season_dates():
     # Arbitrarily subtract 2 days (any number > 1 will do)
     a_day_last_season = current_season_start - timedelta(days=2)
     previous_season = get_season(date=a_day_last_season)
-    (previous_season_start, previous_season_end) = seasonal_bounds[previous_season]
+    # Use the boundaries for the previous season's own date: in Jan/Feb, today's boundaries
+    # would put "autumn" in the current year (in the future) instead of last year
+    (previous_season_start, previous_season_end) = get_seasonal_boundaries(date=a_day_last_season)[previous_season]
 
     return isoformat(previous_season_start), isoformat(previous_season_end)
 
