@@ -209,7 +209,7 @@ Operations are defined in [`operations.yml`](./operations.yml). The key of each 
 | `airnow_pm25` | AirNow PM2.5 `RawConcentration` (1-hour average, μg/m³), comparable to `clarity_pm25` | `scripts/clarity_qa_qc.R` | Active once `AIRNOW_API_KEY` is set |
 | `airnow_no2` | AirNow NO2 `RawConcentration`, falling back to `Value` (ppb), comparable to `clarity_no2` | `scripts/clarity_qa_qc.R` | Active once `AIRNOW_API_KEY` is set |
 
-`scripts/clarity_qa_qc.R` does no additional cleaning. It aggregates Clarity's hourly values into daily, weekly, monthly, seasonal and yearly averages using the thresholds above. `scripts/pm25_qa_qc.R` expects `pm2_5ConcMassIndividual`, `relHumidInternalIndividual` and `temperatureInternalIndividual`.
+`scripts/clarity_qa_qc.R` does no additional cleaning. It aggregates hourly values (from Clarity or AirNow) into daily, weekly, monthly, seasonal and yearly averages using the thresholds above. `scripts/pm25_qa_qc.R` expects `pm2_5ConcMassIndividual`, `relHumidInternalIndividual` and `temperatureInternalIndividual`.
 
 ### AirNow operations
 
@@ -221,6 +221,7 @@ The `airnow_*` operations fetch hourly data from US EPA regulatory monitors in C
 - Only sites inside a City of Chicago community area are kept (`AIRNOW_CITY_ONLY`), searched within `AIRNOW_BBOX`.
 - AirNow labels an hour by its start. The pipeline relabels it by its end, to match Clarity's `endOfPeriod`.
 - AirNow has no `qcAssessment`, so missing or invalid values (negative sentinels such as `-999`) are discarded instead.
+- If AirNow returns no values for a metric in the date range (for example, when no Chicago monitor reports NO2), that operation is skipped and its dataset is left unchanged. Slow or failed AirNow requests are retried.
 
 ### Adding an operation
 
@@ -243,7 +244,7 @@ Parquet files use [Brotli compression](https://parquet.apache.org/docs/file-form
 
 ### Metric datasets (`{metric}.parquet.brotli`)
 
-One row per time period, one column per sensor (`datasourceId`). The `type` column is one of `hour`, `day`, `week`, `month`, `season` or `year`, and `date` labels the period (e.g. `2026-01-01 04:00:00`, `2026-W06`, `2026-01`). Rows are sorted with the latest hourly data first, which makes the dashboard's initial load fast.
+One row per time period, one column per sensor (`datasourceId`). The `type` column is one of `hour`, `day`, `week`, `month`, `season` or `year`, and `date` labels the period (e.g. `2026-01-01 04:00:00`, `2026-01-01`, `2026-W06`, `2026-01`, `2026-summer`, `2026`). Rows are sorted with the latest hourly data first, which makes the dashboard's initial load fast.
 
 ```
 datasourceId   type                 date  DACZY2913  ...  DZLAV7766  DZTFU6199  DZUWB2477
@@ -310,17 +311,19 @@ Each workflow also runs the same command for `airnow_aqi airnow_pm25 airnow_no2`
 | `historical-daily` | [`daily.yml`](.github/workflows/daily.yml) | Daily at 01:30 | `--historical --daily --fetch` |
 | `historical-weekly` | [`weekly.yml`](.github/workflows/weekly.yml) | Mondays at 01:30 | `--historical --weekly --fetch` |
 | `historical-monthly` | [`monthly.yml`](.github/workflows/monthly.yml) | 1st of each month at 01:30 | `--historical --monthly --fetch` |
-| `historical-seasonal` | [`seasonal.yml`](.github/workflows/seasonal.yml) | Manual only (schedule disabled) | `--historical --seasonal --fetch` |
+| `historical-seasonal` | [`seasonal.yml`](.github/workflows/seasonal.yml) | 1st of March, June, September and December at 01:30 | `--historical --seasonal --fetch` |
 | `historical-yearly` | [`yearly.yml`](.github/workflows/yearly.yml) | January 1st at 01:30 | `--historical --yearly --fetch` |
 
-Seasons are labeled `YYYY-S1` … `YYYY-S4`:
+Seasons follow meteorological seasons, and are labeled `YYYY-<season>`:
 
-| Label | Season | Dates |
-| --- | --- | --- |
-| S1 | Spring | Mar 21 – Jun 21 |
-| S2 | Summer | Jun 21 – Sep 23 |
-| S3 | Fall | Sep 23 – Dec 21 |
-| S4 | Winter | Dec 21 – Mar 21 |
+| Label | Months |
+| --- | --- |
+| `YYYY-spring` | March – May |
+| `YYYY-summer` | June – August |
+| `YYYY-autumn` | September – November |
+| `YYYY-winter` | December (of the previous year) – February |
+
+December counts toward the following year's winter. For example, December 2026 – February 2027 is `2027-winter`.
 
 ### Running a workflow manually
 
