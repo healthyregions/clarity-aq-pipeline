@@ -92,7 +92,16 @@ class AirNowAPI(object):
         redacted = {k: v for k, v in params.items() if k != 'API_KEY'}
         log.info(f'Submitting AirNow query: {redacted}')
         for attempt in range(max_retries + 1):
-            r = requests.get(self.dataUrl, params=params, timeout=120)
+            try:
+                r = requests.get(self.dataUrl, params=params, timeout=120)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as ex:
+                # AirNow is sometimes slow to respond; retry instead of failing the whole run
+                if attempt >= max_retries:
+                    raise
+                wait = min(60, 5 * 2 ** attempt)
+                log.warning(f'AirNow API request failed ({type(ex).__name__}) - retrying in {wait}s ({attempt + 1}/{max_retries})')
+                sleep(wait)
+                continue
             if r.status_code == 429 or r.status_code >= 500:
                 wait = min(60, 5 * 2 ** attempt)
                 log.warning(f'AirNow API returned HTTP {r.status_code} - retrying in {wait}s ({attempt + 1}/{max_retries})')

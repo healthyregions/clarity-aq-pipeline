@@ -126,6 +126,9 @@ def main(args):
                 # Fetch recent measurements and save locations from them
                 if source == 'airnow':
                     recent_measurements_df, locations_df = fetch_airnow_metrics(s3api=s3api, op_defn=op_defn, start_time=start_time, end_time=None)
+                    if recent_measurements_df.empty:
+                        log.warning(f'AirNow returned no {metric_name} values in the City of Chicago since {start_time} - skipping')
+                        continue
                 else:
                     clarity = RecentMeasurements(s3api=s3api)
                     recent_measurements_df, locations_df, token = clarity.recent_fetch_metrics(start_time=start_time, metricSelect=metricSelect, outputFrequency=outputFrequency, qc=qc)
@@ -161,6 +164,9 @@ def main(args):
                 # Fetch/poll for historical measurements and save locations from them
                 if args.fetch and source == 'airnow':
                     historical_df, locations = fetch_airnow_metrics(s3api=s3api, op_defn=op_defn, start_time=start_time, end_time=end_time)
+                    if historical_df.empty:
+                        log.warning(f'AirNow returned no {metric_name} values in the City of Chicago for {start_time} - {end_time} - skipping')
+                        continue
                     historical_df.to_csv(fetched_data_path)
                     log.info(f'Historical AirNow data fetched successfully: {start_time} - {end_time} -> {fetched_data_path}')
                 elif args.fetch:
@@ -252,6 +258,10 @@ def main(args):
             new_sensor_df = pd.pivot_table(data=measurements_df, values=metric_name, index=['type', 'date'], columns=['datasourceId'], aggfunc='last', dropna=True)
 
             new_sensor_df = new_sensor_df.rename(columns={'datasourceId': ''}).reset_index()
+
+            if new_sensor_df.empty:
+                log.warning(f'No {metric_name} values left after cleaning - leaving {metric_name}.parquet unchanged')
+                continue
 
             s3api.update_measurements_df(
                 metric_name=metric_name,
