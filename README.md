@@ -244,7 +244,7 @@ Parquet files use [Brotli compression](https://parquet.apache.org/docs/file-form
 
 ### Metric datasets (`{metric}.parquet.brotli`)
 
-One row per time period, one column per sensor (`datasourceId`). The `type` column is one of `hour`, `day`, `week`, `month`, `season` or `year`, and `date` labels the period (e.g. `2026-01-01 04:00:00`, `2026-01-01`, `2026-W06`, `2026-01`, `2026-summer`, `2026`). Rows are sorted with the latest hourly data first, which makes the dashboard's initial load fast.
+One row per time period, one column per sensor (`datasourceId`). The `type` column is one of `hour`, `day`, `week`, `month`, `season` or `year`, and `date` labels the period (e.g. `2026-01-01 04:00:00`, `2026-01-01`, `2026-W06`, `2026-01`, `2026-summer`, `2026`). Rows are grouped by `type` (hourly rows first, then daily, weekly, monthly, seasonal and yearly), and sorted newest first within each type, which makes the dashboard's initial load fast. Sorting compares the `date` text, so season rows are in alphabetical rather than chronological order within a year (`winter`, `summer`, `spring`, `autumn`). Sort them by date range before displaying them in order.
 
 ```
 datasourceId   type                 date  DACZY2913  ...  DZLAV7766  DZTFU6199  DZUWB2477
@@ -314,7 +314,7 @@ Each workflow also runs the same command for `airnow_aqi airnow_pm25 airnow_no2`
 | `historical-seasonal` | [`seasonal.yml`](.github/workflows/seasonal.yml) | 1st of March, June, September and December at 01:30 | `--historical --seasonal --fetch` |
 | `historical-yearly` | [`yearly.yml`](.github/workflows/yearly.yml) | January 1st at 01:30 | `--historical --yearly --fetch` |
 
-Seasons follow meteorological seasons, and are labeled `YYYY-<season>`:
+Seasons follow meteorological seasons (by UTC date), and are labeled `YYYY-<season>`:
 
 | Label | Months |
 | --- | --- |

@@ -100,11 +100,13 @@ def get_previous_month_dates():
     return isoformat(previous_month_start), isoformat(previous_month_end)
 
 
-# For simplicity, "season" is currently defined as a set of months
-#   S1 => Spring => March / April / May
-#   S2 => Summer => June / July / August
-#   S3 => Fall => September / October / November
-#   S4 => Winter => December / January / February
+# For simplicity, "season" is currently defined as a set of months (meteorological seasons, UTC).
+# The R scripts label these {year}-spring / -summer / -autumn / -winter, where December counts
+# toward the following year's winter (e.g. Dec 2026 - Feb 2027 => 2027-winter)
+#   spring => March / April / May
+#   summer => June / July / August
+#   autumn => September / October / November
+#   winter => December / January / February
 def get_seasonal_boundaries(date=datetime.now(UTC)):
     month_start = date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     month = month_start.month
@@ -116,7 +118,7 @@ def get_seasonal_boundaries(date=datetime.now(UTC)):
         'autumn': (datetime(year, 9, 1, tzinfo=UTC), datetime(year, 12, 1, tzinfo=UTC) - timedelta(microseconds=1)),
 
         # Winter may use last year or next year
-        #   month == 12 and day_of_month >= 21  =>  we are early in the winter, it will last until next year
+        #   month == 12  =>  we are early in the winter, it will last until next year
         #   month != 12 =>  we are late in the winter, it has gone on since last year
         'winter': (
             datetime(year if month == 12 else year - 1, 12, 1, tzinfo=UTC),
